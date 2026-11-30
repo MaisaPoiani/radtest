@@ -31,9 +31,11 @@ Library use:
 
 Command line:
     python3 egse.py /dev/serial0 status
-    python3 egse.py /dev/serial0 set RL1 RL17 RL4     # relays; loads unchanged
+    python3 egse.py /dev/serial0 set RL1 RL17 RL4     # turn these on; relays already on stay on
+    python3 egse.py /dev/serial0 set RL4 -RL17        # RL4 on, RL17 off, the rest unchanged
     python3 egse.py /dev/serial0 load 2 128           # load 2 PWM = 128/256; relays unchanged
-    python3 egse.py /dev/serial0 off                  # relays off, loads 0
+    python3 egse.py /dev/serial0 off RL1 RL4          # turn these off; the rest and loads unchanged
+    python3 egse.py /dev/serial0 off                  # all relays off, loads 0
     python3 egse.py /dev/serial0 walk                 # each relay alone for 1 s
 
 Needs pyserial (sudo apt install python3-serial).
@@ -266,6 +268,8 @@ class EGSE:
         self.ser = serial.Serial(port, BAUD, timeout=timeout)
         self.ser.reset_input_buffer()
         self.last: Optional[Status] = None
+        self.last_tx = b""     # last command bytes sent, as on the wire
+        self.last_frame = b""  # last status frame received, as on the wire
 
     def close(self):
         self.ser.close()
@@ -285,7 +289,8 @@ class EGSE:
         loads = check_loads(loads)
         if check:
             check_interlock(mask)
-        self.ser.write(b"R" + mask.to_bytes(RELAY_BYTES, "big") + bytes(loads))
+        self.last_tx = b"R" + mask.to_bytes(RELAY_BYTES, "big") + bytes(loads)
+        self.ser.write(self.last_tx)
         self.ser.flush()
         return mask, loads
 
@@ -298,10 +303,11 @@ class EGSE:
 
     def get_status(self) -> Status:
         self.ser.reset_input_buffer()  # drop anything unused
-        self.ser.write(b"S")
+        self.last_tx = b"S"
+        self.ser.write(self.last_tx)
         self.ser.flush()
-        frame = self.ser.read(FRAME_LEN)
-        self.last = decode_frame(frame)
+        self.last_frame = frame = self.ser.read(FRAME_LEN)
+        self.last = decode_frame(frame)  # last_frame is kept even if this raises
         return self.last
 
     def set_and_verify(self, relays: RelaySpec, loads: Optional[Sequence[int]] = None,
@@ -338,6 +344,14 @@ def print_status(s: Status) -> None:
         print(f"  {name:8s} {r:5d}  {v:9.3f} {unit}")
 
 
+def split_on_off(args: Sequence[str]) -> tuple:
+    """ '-RL3' means turn RL3 off."""
+    on, off = [], []
+    for tok in " ".join(args).replace(",", " ").split():
+        (off if tok.startswith("-") else on).append(tok.lstrip("-"))
+    return relay_mask(" ".join(on)), relay_mask(" ".join(off))
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__)
@@ -347,12 +361,18 @@ def main(argv):
         if cmd == "status":
             print_status(e.get_status())
         elif cmd == "set":
-            print_status(e.set_and_verify(" ".join(args)))
+            on, off = split_on_off(args)
+            st = e.get_status()
+            print_status(e.set_and_verify((st.relays | on) & ~off))
         elif cmd == "load" and len(args) == 2:
             st = e.get_status()
             loads = list(st.loads)
             loads[int(args[0]) - 1] = int(args[1])
             print_status(e.set_and_verify(st.relays, loads))
+        elif cmd == "off" and args:
+            on, off = split_on_off(args)
+            st = e.get_status()
+            print_status(e.set_and_verify(st.relays & ~(on | off)))
         elif cmd == "off":
             print_status(e.set_and_verify(0, (0,) * N_LOADS))
         elif cmd == "walk":
@@ -370,4 +390,3 @@ def main(argv):
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
-
