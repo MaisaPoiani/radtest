@@ -50,6 +50,9 @@ Commands (one per line in a script; also usable as "juliet ..." steps in radtest
     samples_per_point <cb> <sweep>                                      (fn 0x94)
     points <cb> <sweep>            points per step                      (fn 0xA4)
         (these five also take one raw 32-bit value, as JULIET: high 16 = first, low 16 = second)
+    get_steps | get_samples_per_step | get_skip | get_samples_per_point | get_points
+                                   read back the sweep settings  (fn 0x68 0x78 0x88 0x98 0xA8)
+    sweep_count                    sweep activation counter             (fn 0x58)
     table_voltage <table> <step> <value>   one sweep-table value        (fn 0xB4)
                                    (the FPGA takes table 1 or 2 = probe 1 or 2)
     table_get <table> <step>                                            (fn 0xBA)
@@ -91,6 +94,10 @@ import os
 import sys
 import threading
 import time
+from typing import Optional
+
+#import juliet as j
+#j.cmd_listen 
 
 APID = 22
 SOURCE_ID = 100
@@ -256,6 +263,11 @@ def command(line: str):
         return fm(FN["SET_SWT_SAMPLES_PER_POINT"], 0x01, ARG["N_F"], *u32(pair(a)))
     if c == "points":
         return fm(FN["SET_SWT_NPOINTS"], 0x01, ARG["N_POINTS"], *u32(pair(a)))
+    gets = {"get_steps": "GET_SWT_STEPS", "get_samples_per_step": "GET_SWT_SAMPLES_PER_STEP",
+            "get_skip": "GET_SWT_SAMPLE_SKIP", "get_samples_per_point": "GET_SWT_SAMPLES_PER_POINT",
+            "get_points": "GET_SWT_NPOINTS", "sweep_count": "GET_SWT_SWEEP_CNT"}
+    if c in gets:
+        return fm(FN[gets[c]], 0x00)
     if c == "table_voltage":
         v = n(2)
         return fm(FN["SET_SWT_VOL_LVL"], 0x03, ARG["TABLE_ID"], n(0) & 0xFF,
@@ -283,22 +295,30 @@ def command(line: str):
 class Juliet:
     """One UART to the DUT. Sends commands; a thread receives, decodes and logs."""
 
-    def __init__(self, port: str, logdir: str, baud: int = BAUD, event=None):
+    def __init__(self, port: str, logdir: Optional[str], baud: int = BAUD, event=None,
+                 on_frame=None):
+        """on_frame(direction, frame_bytes, label) is called for every frame in
+        and out (from the reader thread for RX). logdir=None writes no files
+        (no frames.log, cb_data.csv or hk_data.csv): the caller logs via on_frame."""
         import serial
-        os.makedirs(logdir, exist_ok=True)
         self.event = event or (lambda msg: print(msg, flush=True))
+        self.on_frame = on_frame
         self.ser = serial.Serial(port, baud, timeout=0.2)
-        self.frames = open(os.path.join(logdir, "frames.log"), "a")
-        self.cb_f, self.cb = self._csv(logdir, "cb_data.csv",
-                                       ["pc_time", "counter", "g1", "probe1_V", "g2", "probe2_V"])
-        self.hk_f, self.hk = self._csv(logdir, "hk_data.csv", ["pc_time", "hk_type", "sid", "data"])
+        self.frames = self.cb_f = self.cb = self.hk_f = self.hk = None
+        if logdir:
+            os.makedirs(logdir, exist_ok=True)
+            self.frames = open(os.path.join(logdir, "frames.log"), "a")
+            self.cb_f, self.cb = self._csv(logdir, "cb_data.csv",
+                                           ["pc_time", "counter", "g1", "probe1_V", "g2", "probe2_V"])
+            self.hk_f, self.hk = self._csv(logdir, "hk_data.csv", ["pc_time", "hk_type", "sid", "data"])
         self.lock = threading.Lock()
         self.last_rx = 0.0                     # time.time() of the last good frame
         self.counts = dict(tx=0, rx=0, bad=0, ack_ok=0, ack_fail=0, hk=0, cb_points=0)
         self.stop = threading.Event()
         self.t = threading.Thread(target=self._reader, daemon=True)
         self.t.start()
-        self.event(f"JULIET link open on {port} @ {baud}, logs in {logdir}")
+        self.event(f"JULIET link open on {port} @ {baud}"
+                   + (f", logs in {logdir}" if logdir else ""))
 
     @staticmethod
     def _csv(logdir, name, header):
@@ -311,10 +331,16 @@ class Juliet:
         return f, w
 
     def _log_frame(self, direction: str, frame: bytes, label: str):
-        stamp = dt.datetime.now().isoformat(timespec="milliseconds")
-        with self.lock:
-            self.frames.write(f"{stamp} {direction} {label:28s} {frame.hex(' ')}\n")
-            self.frames.flush()
+        if self.frames:
+            stamp = dt.datetime.now().isoformat(timespec="milliseconds")
+            with self.lock:
+                self.frames.write(f"{stamp} {direction} {label:28s} {frame.hex(' ')}\n")
+                self.frames.flush()
+        if self.on_frame:
+            try:
+                self.on_frame(direction, frame, label)
+            except Exception as exc:  # a logging problem must not stop the link
+                self.event(f"JULIET on_frame error: {exc}")
 
     # sending
     def send(self, service: int, subtype: int, data=(), label: str = ""):
@@ -375,9 +401,10 @@ class Juliet:
                 sid = d[15]
                 kind = HK_SID.get(sid, "UNKNOWN")
                 self.counts["hk"] += 1
-                with self.lock:
-                    self.hk.writerow([now, kind, sid, d[15:23].hex(" ")])
-                    self.hk_f.flush()
+                if self.hk:
+                    with self.lock:
+                        self.hk.writerow([now, kind, sid, d[15:23].hex(" ")])
+                        self.hk_f.flush()
                 return f"HK {kind}"
             if service == S_TEST:
                 return {2: "ALIVE REPORT", 4: "CONN TEST REPORT"}.get(subtype, f"TEST {subtype}")
@@ -396,9 +423,10 @@ class Juliet:
                     v2 = v2 - 4194304 if v2 > 2097151 else v2
                     rows.append([now, counter + i, g1, f"{v1 * 10 / 131072:.6f}",
                                  g2, f"{v2 * 10 / 131072:.6f}"])
-                with self.lock:
-                    self.cb.writerows(rows)
-                    self.cb_f.flush()
+                if self.cb:
+                    with self.lock:
+                        self.cb.writerows(rows)
+                        self.cb_f.flush()
                 self.counts["cb_points"] += len(rows)
                 return f"SCIENCE CB {len(rows)} pts"
             return f"REPLY {FN_NAME.get(fid, hex(fid))}"
@@ -412,7 +440,8 @@ class Juliet:
         self.t.join(1)
         self.ser.close()
         for f in (self.frames, self.cb_f, self.hk_f):
-            f.close()
+            if f:
+                f.close()
 
 
 def main():
