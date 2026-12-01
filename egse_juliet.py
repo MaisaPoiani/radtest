@@ -28,7 +28,11 @@ are the 12-bit codes in the EGSE status frame, 3 hex digits each):
     (30-Nov-2026 14:02:11) -> 52 00 10 00 00 00 00       set outputs: R, relays, loads
 The DataHub also keeps its own record on its SD card (decode_sd.py).
 
-BACKUP: every BACKUP_EVERY_S (1 day) and when the script stops, both logs are
+The DataHub SD card state is shown at the start and whenever it changes
+("DataHub SD card: recording ..." or "error: DataHub SD card: ...").
+
+BACKUP: at the start (a test), every BACKUP_EVERY_S (1 day) and when the
+script stops, both logs are
 copied with rclone into the Google Drive folder BACKUP_FOLDER_ID (each copy
 replaces the previous one of the same run). One-time setup on the Pi:
     sudo apt install rclone
@@ -415,8 +419,12 @@ class Backup:
         self.t.start()
 
     def _loop(self):
-        while not self.stop.wait(self.every):
+        # one copy at once, so a broken rclone setup shows up at the start
+        # of the run instead of a day later
+        while True:
             run("backup", self.backup)
+            if self.stop.wait(self.every):
+                return
 
     def backup(self):
         errors = []
@@ -437,6 +445,9 @@ class Backup:
                     os.remove(snap)
             if r.returncode:
                 errors.append(f"{name}: {(r.stderr.strip().splitlines() or ['?'])[-1]}")
+            else:
+                msg(f"backup: {name} -> {dest}"
+                    + (f" (folder {BACKUP_FOLDER_ID})" if BACKUP_FOLDER_ID else ""))
         if errors:
             raise RuntimeError(f"rclone to {self.remote}: {'; '.join(errors)}")
 
@@ -447,8 +458,34 @@ class Backup:
         run("backup", self.backup)
 
 
+SD_BITS = egse.UC_SD_PRESENT | egse.UC_SD_FILE_OPEN | egse.UC_SD_ERROR
+
+
+def sd_state(uc):
+    """(ok, text) for the DataHub SD card bits of the uC status byte."""
+    if not uc & egse.UC_SD_PRESENT:
+        return False, ("no card seen by the DataHub (it only looks at power-on: "
+                       "put the card in, then power-cycle / reset the DataHub)")
+    if uc & egse.UC_SD_ERROR:
+        return False, ("card present but mount, file open or write FAILED "
+                       "(FAT32 card? not full? write-protect? reset the DataHub)")
+    if uc & egse.UC_SD_FILE_OPEN:
+        return True, ("recording to EGSE_FPGA_F_<n>.bin "
+                      "(written in 64 kB blocks, about every 35 s)")
+    return False, "card present but no file open"
+
+
 class LoggedEGSE(egse.EGSE):
-    """egse.EGSE that logs every command and every status frame as raw bytes."""
+    """egse.EGSE that logs every command and every status frame as raw bytes,
+    and reports on the terminal when the DataHub SD card state changes."""
+    sd_last = None
+
+    def check_sd(self, uc):
+        sd = uc & SD_BITS
+        if sd != self.sd_last:
+            self.sd_last = sd
+            ok, text = sd_state(sd)
+            msg(("" if ok else "error: ") + "DataHub SD card: " + text)
 
     def set_outputs(self, *args, **kw):
         result = super().set_outputs(*args, **kw)
@@ -458,7 +495,9 @@ class LoggedEGSE(egse.EGSE):
     def get_status(self):
         self.last_frame = b""
         try:
-            return super().get_status()
+            st = super().get_status()
+            self.check_sd(st.uc_status)
+            return st
         finally:  # logged even if the frame is short or bad
             LOG_EGSE.raw("->", b"S")
             LOG_EGSE.raw("<-", self.last_frame)
