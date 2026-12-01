@@ -13,10 +13,10 @@ if it runs as a service). When stopped, everything is switched off.
 The whole sequence is checked before anything is switched on, so a typo
 stops the script at once instead of in the middle of the test.
 
-The terminal shows, for each step:
-    start <step> function
-    error: <step>: <what went wrong>        (the sequence goes on with the next step)
-    <step> function done
+The terminal shows, for each step (each line with a time stamp):
+    (30-Nov-2026 14:02:11) start <step> function
+    (30-Nov-2026 14:02:11) error: <step>: <what went wrong>   (the sequence goes on with the next step)
+    (30-Nov-2026 14:02:11) <step> function done
 
 LOGS (on the Pi, one pair per run, open until the script stops)
     <LOGDIR>/<dd-Mon-yyyy HH.MM.SS> EGSE.log     the DataHub link (EGSE_PORT)
@@ -99,10 +99,7 @@ connect 5V5
 on A
 wait 30s            # switch on, no load
 
-# Load values are PWM settings 0..255 (TBD: find them in the hardware tests;
-# targets: -15V 100-150 mA, 3V7 650-800 mA, 5V5 300-400 mA, 15V 100-150 mA)
-# load 1 = -15V, load 2 = 3V7, load 3 = 5V5 or 15V (whichever is connected)
-
+# Load values are PWM settings 0..255 
 # --- phase 1: -15V, 3V7 and 5V5 loaded (low, then high load) ---
 load 1 128            # -15V
 load 2 128            # 3V7
@@ -399,7 +396,7 @@ def logs():
 
 def msg(text):
     """Terminal only: the log files hold nothing but time stamps and bytes."""
-    print(text, flush=True)
+    print(f"({dt.datetime.now().strftime('%d-%b-%Y %H:%M:%S')}) {text}", flush=True)
 
 
 def jul_frame(direction, frame, label):
@@ -499,7 +496,7 @@ def main():
     if use_juliet:
         LOG_JUL = LogFile(base + " JULIET.log")
     for lg in logs():
-        print(f"log: {lg.path}", flush=True)
+        msg(f"log: {lg.path}")
     backup = Backup(BACKUP_REMOTE, BACKUP_EVERY_S) if BACKUP_REMOTE else None
 
     E = LoggedEGSE(a.egse_port)
