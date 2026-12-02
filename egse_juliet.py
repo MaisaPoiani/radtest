@@ -108,11 +108,11 @@ wait 30s            # switch on, no load
 load 1 128            # -15V
 load 2 128            # 3V7
 load 3 128            # 5V5
-wait 10m
+wait 1m
 load 1 160
 load 2 160
 load 3 160
-wait 10m
+wait 1m
 disconnect 5V5
 
 # --- phase 2: -15V, 3V7 and 15V loaded ---
@@ -120,11 +120,11 @@ connect 15V
 load 1 128            # -15V
 load 2 128            # 3V7
 load 3 128            # 15V
-wait 10m
+wait 1m
 load 1 160
 load 2 160
 load 3 160
-wait 10m
+wait 1m
 
 # --- DUT A off before DUT C ---
 off all
@@ -486,6 +486,16 @@ class LoggedEGSE(egse.EGSE):
             self.sd_last = sd
             ok, text = sd_state(sd)
             msg(("" if ok else "error: ") + "DataHub SD card: " + text)
+            if not ok and sd & egse.UC_SD_PRESENT:
+                self.last_frame = b""
+                try:
+                    for line in egse.sd_diag_text(self.sd_diag()).splitlines():
+                        msg("  " + line.strip())
+                except egse.EGSEError as exc:
+                    msg(f"  (no SD diagnosis: {exc})")
+                finally:
+                    LOG_EGSE.raw("->", b"D")
+                    LOG_EGSE.raw("<-", self.last_frame)
 
     def set_outputs(self, *args, **kw):
         result = super().set_outputs(*args, **kw)
@@ -496,11 +506,11 @@ class LoggedEGSE(egse.EGSE):
         self.last_frame = b""
         try:
             st = super().get_status()
-            self.check_sd(st.uc_status)
-            return st
         finally:  # logged even if the frame is short or bad
             LOG_EGSE.raw("->", b"S")
             LOG_EGSE.raw("<-", self.last_frame)
+        self.check_sd(st.uc_status)
+        return st
 
 
 # runner
